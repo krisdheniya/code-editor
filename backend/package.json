@@ -4,6 +4,10 @@
   "description": "CodeSphere backend - code execution and REPL platform",
   "main": "dist/index.js",
   "scripts": {
+    "agent": "node dist/agent/worker.js",
+    "mcp": "node dist/agent/mcp.js",
+    "benchmark": "tsx src/agent/benchmark.ts",
+    "test": "node --import tsx --test test/agent.test.ts",
     "build": "tsc",
     "dev": "tsx watch src/index.ts",
     "start": "node dist/index.js",
@@ -12,19 +16,25 @@
     "migrate": "tsx src/db/migrate.ts"
   },
   "dependencies": {
+    "@langchain/core": "^1.5.6",
+    "@langchain/langgraph": "^1.8.1",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "bcryptjs": "^2.4.3",
+    "bullmq": "^6.7.16",
     "cors": "^2.8.5",
     "dockerode": "^4.0.2",
     "dotenv": "^16.4.5",
     "express": "^4.21.0",
     "ioredis": "^5.4.1",
     "jsonwebtoken": "^9.0.2",
+    "langfuse": "^3.39.2",
     "pg": "^8.13.0",
     "pino": "^9.4.0",
     "pino-pretty": "^11.2.2",
     "uuid": "^10.0.0",
     "ws": "^8.18.0",
-    "zod": "^3.23.8"
+    "zod": "^3.25.76",
+    "zod-to-json-schema": "^3.25.2"
   },
   "devDependencies": {
     "@types/bcryptjs": "^2.4.6",
@@ -36,6 +46,7 @@
     "@types/pg": "^8.11.10",
     "@types/uuid": "^10.0.0",
     "@types/ws": "^8.5.12",
+    "prettier": "^3.10.3",
     "tsx": "^4.19.0",
     "typescript": "^5.6.2"
   }

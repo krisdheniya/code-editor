@@ -19,7 +19,11 @@
 
 import { redis, redisPub } from '../db/redis.client';
 import { QueuedJob } from '../types';
-import { createSandboxContainer, executeInContainer, destroyContainer } from '../execution/container.manager';
+import {
+  createSandboxContainer,
+  executeInContainer,
+  destroyContainer,
+} from '../execution/container.manager';
 import { updateJobStatus, completeJob, jobHasResult } from '../services/job.service';
 import { config } from '../config';
 import { createLogger } from '../utils/logger';
@@ -36,11 +40,12 @@ const PROCESSING_KEY = 'codesphere:jobs:processing';
 export async function startConsumer(workerId: string): Promise<void> {
   log.info({ workerId }, 'Worker consumer started, waiting for jobs...');
 
+  const blocking = redis.duplicate();
   while (true) {
     try {
       // BRPOPLPUSH: pop from queue, push to processing list, block if empty.
       // Timeout of 5s means we periodically wake up to check for shutdown signals.
-      const raw = await redis.brpoplpush(QUEUE_KEY, PROCESSING_KEY, 5);
+      const raw = await blocking.brpoplpush(QUEUE_KEY, PROCESSING_KEY, 5);
 
       if (!raw) {
         // Timeout — no job available, loop again
@@ -54,6 +59,11 @@ export async function startConsumer(workerId: string): Promise<void> {
       const lockKey = `codesphere:job:${job.jobId}:lock`;
       await redis.set(lockKey, workerId, 'EX', config.worker.visibilityTimeoutS);
 
+      if (await jobHasResult(job.jobId)) {
+        await redis.lrem(PROCESSING_KEY, 1, raw);
+        await redis.del(lockKey);
+        continue;
+      }
       // Update job state to running
       await redis.set(`codesphere:job:${job.jobId}:state`, 'running', 'EX', 3600);
       await updateJobStatus(job.jobId, 'running');
@@ -65,11 +75,10 @@ export async function startConsumer(workerId: string): Promise<void> {
       await redis.lrem(PROCESSING_KEY, 1, raw);
       await redis.del(lockKey);
       await redis.del(`codesphere:job:${job.jobId}:state`);
-
     } catch (err: any) {
       log.error({ workerId, err: err.message }, 'Consumer loop error');
       // Brief backoff on error
-      await new Promise(resolve => setTimeout(resolve, 1000));
+      await new Promise((resolve) => setTimeout(resolve, 1000));
     }
   }
 }
@@ -86,16 +95,33 @@ async function processJob(job: QueuedJob, workerId: string): Promise<void> {
     return;
   }
 
-  let container;
+  let container: Awaited<ReturnType<typeof createSandboxContainer>> | undefined;
+  let timer: NodeJS.Timeout | undefined;
   try {
+    const cancelled = () => redis.exists('cancel:' + job.runId);
+    if (job.runId && (await cancelled())) throw Error('Cancelled');
     // Create a fresh sandboxed container
-    container = await createSandboxContainer(job.language);
+    container = await createSandboxContainer(job.language, true);
     await container.start();
 
     log.info({ jobId: job.jobId, containerId: container.id }, 'Container started for batch job');
 
+    if (job.runId)
+      timer = setInterval(
+        () =>
+          cancelled()
+            .then((stop) => stop && container?.kill())
+            .catch(() => {}),
+        500,
+      );
     // Execute user code
-    const result = await executeInContainer(container, job.language, job.code, config.execution.timeoutMs);
+    const result = await executeInContainer(
+      container,
+      job.language,
+      job.code,
+      config.execution.timeoutMs,
+      job.stdin,
+    );
 
     // Another idempotency check right before writing (race condition guard)
     if (await jobHasResult(job.jobId)) {
@@ -113,18 +139,20 @@ async function processJob(job: QueuedJob, workerId: string): Promise<void> {
         type: 'job_update',
         jobId: job.jobId,
         data: completedJob,
-      })
+      }),
     );
 
     const totalTime = Date.now() - startTime;
-    log.info({
-      jobId: job.jobId,
-      workerId,
-      totalTime,
-      executionTimeMs: result.executionTimeMs,
-      status: completedJob.status,
-    }, 'Batch job processed');
-
+    log.info(
+      {
+        jobId: job.jobId,
+        workerId,
+        totalTime,
+        executionTimeMs: result.executionTimeMs,
+        status: completedJob.status,
+      },
+      'Batch job processed',
+    );
   } catch (err: any) {
     log.error({ jobId: job.jobId, workerId, err: err.message }, 'Batch job processing failed');
 
@@ -132,8 +160,8 @@ async function processJob(job: QueuedJob, workerId: string): Promise<void> {
     try {
       const failResult = {
         stdout: '',
-        stderr: `Worker error: ${err.message}`,
-        exitCode: 1,
+        stderr: 'Worker error: execution unavailable',
+        exitCode: -1,
         executionTimeMs: Date.now() - startTime,
         timedOut: false,
         oomKilled: false,
@@ -146,12 +174,13 @@ async function processJob(job: QueuedJob, workerId: string): Promise<void> {
           type: 'job_update',
           jobId: job.jobId,
           data: failedJob,
-        })
+        }),
       );
     } catch (writeErr: any) {
       log.error({ jobId: job.jobId, err: writeErr.message }, 'Failed to write failure result');
     }
   } finally {
+    clearInterval(timer);
     // Always clean up the container
     if (container) {
       try {

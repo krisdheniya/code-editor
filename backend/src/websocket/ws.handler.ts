@@ -18,7 +18,7 @@ export function setupWebSocketServer(server: HttpServer) {
   const subscriptions = new Map<string, Set<AuthenticatedWebSocket>>();
 
   // Subscribe to Redis pub/sub channel for job completion events
-  redisSub.subscribe('codesphere:job-updates', (err) => {
+  redisSub.subscribe('agent-events', 'codesphere:job-updates', (err) => {
     if (err) {
       log.error({ err }, 'Failed to subscribe to Redis job-updates channel');
     } else {
@@ -27,6 +27,13 @@ export function setupWebSocketServer(server: HttpServer) {
   });
 
   redisSub.on('message', (channel, message) => {
+    if (channel === 'agent-events') {
+      const { owner, id, event } = JSON.parse(message);
+      for (const c of wss.clients)
+        if ((c as AuthenticatedWebSocket).userId === owner && c.readyState === 1)
+          c.send(JSON.stringify({ type: 'agent', id, event }));
+      return;
+    }
     if (channel !== 'codesphere:job-updates') return;
 
     try {
@@ -38,7 +45,7 @@ export function setupWebSocketServer(server: HttpServer) {
         const payload = JSON.stringify({ type: 'job_update', jobId, data });
 
         for (const client of clients) {
-          if (client.readyState === WebSocket.OPEN) {
+          if (client.userId === data.userId && client.readyState === WebSocket.OPEN) {
             client.send(payload);
           }
         }

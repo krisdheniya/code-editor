@@ -55,6 +55,8 @@ export interface JwtPayload {
 
 /** Serialized job for Redis queue */
 export interface QueuedJob {
+  stdin?: string;
+  runId?: string;
   jobId: string;
   userId: string;
   language: Language;

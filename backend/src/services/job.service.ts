@@ -43,7 +43,7 @@ export async function updateJobStatus(jobId: string, status: JobStatus): Promise
   }
 
   await query(
-    `UPDATE jobs SET status = $1${extraSql} WHERE id = $2`,
+    `UPDATE jobs SET status = $1${extraSql} WHERE id = $2 AND completed_at IS NULL`,
     params
   );
 

@@ -1,3 +1,4 @@
+import { Agent } from './components/Agent';
 import React, { useState, useEffect } from 'react';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { Header } from './components/Header';
@@ -34,6 +35,7 @@ console.log("Elapsed inside container:", Date.now() - startTime, "ms");
 
 const MainApp: React.FC = () => {
   const { user, token } = useAuth();
+  const [agent, setAgent] = useState(false);
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [language, setLanguage] = useState<Language>('python');
   const [mode, setMode] = useState<ExecutionMode>('repl');
@@ -159,94 +161,97 @@ const MainApp: React.FC = () => {
     <div className="app-container">
       <Header onOpenAuth={() => setShowAuthModal(true)} />
 
-      <div className="main-content">
-        {/* Left Side: Code Editor */}
-        <div className="editor-section">
-          <div className="toolbar">
-            <div className="controls-left">
-              <select
-                className="select-input"
-                value={language}
-                onChange={(e) => handleLanguageChange(e.target.value as Language)}
-              >
-                <option value="python">Python (3.11)</option>
-                <option value="javascript">JavaScript (Node 20)</option>
-              </select>
+      <nav className="modes">
+        <button aria-pressed={!agent} onClick={() => setAgent(false)}>
+          Manual runner
+        </button>
+        <button aria-pressed={agent} onClick={() => (token ? setAgent(true) : setShowAuthModal(true))}>
+          AI Agent
+        </button>
+      </nav>
+      {agent && token ? (
+        <Agent key={token} token={token} />
+      ) : (
+        <div className="main-content">
+          {/* Left Side: Code Editor */}
+          <div className="editor-section">
+            <div className="toolbar">
+              <div className="controls-left">
+                <select
+                  className="select-input"
+                  value={language}
+                  onChange={(e) => handleLanguageChange(e.target.value as Language)}
+                >
+                  <option value="python">Python (3.11)</option>
+                  <option value="javascript">JavaScript (Node 20)</option>
+                </select>
 
-              <div className="mode-toggle">
-                <button
-                  className={`mode-btn ${mode === 'repl' ? 'active' : ''}`}
-                  onClick={() => setMode('repl')}
-                  title="REPL: Pre-warmed container, low-latency synchronous"
-                >
-                  <Zap size={12} style={{ display: 'inline', marginRight: '4px' }} />
-                  REPL Sync
-                </button>
-                <button
-                  className={`mode-btn ${mode === 'batch' ? 'active' : ''}`}
-                  onClick={() => setMode('batch')}
-                  title="Batch: Redis Queue, asynchronous worker pool"
-                >
-                  <Layers size={12} style={{ display: 'inline', marginRight: '4px' }} />
-                  Batch Async
+                <div className="mode-toggle">
+                  <button
+                    className={`mode-btn ${mode === 'repl' ? 'active' : ''}`}
+                    onClick={() => setMode('repl')}
+                    title="REPL: Pre-warmed container, low-latency synchronous"
+                  >
+                    <Zap size={12} style={{ display: 'inline', marginRight: '4px' }} />
+                    REPL Sync
+                  </button>
+                  <button
+                    className={`mode-btn ${mode === 'batch' ? 'active' : ''}`}
+                    onClick={() => setMode('batch')}
+                    title="Batch: Redis Queue, asynchronous worker pool"
+                  >
+                    <Layers size={12} style={{ display: 'inline', marginRight: '4px' }} />
+                    Batch Async
+                  </button>
+                </div>
+              </div>
+
+              <div className="controls-right">
+                <button className="btn btn-success" onClick={handleRunCode} disabled={isRunning}>
+                  <Play size={14} />
+                  {isRunning ? 'Running...' : 'Run Code'}
                 </button>
               </div>
             </div>
 
-            <div className="controls-right">
+            <CodeEditor language={language} code={code} onChange={(val) => setCode(val || '')} />
+          </div>
+
+          {/* Right Side: Output & History */}
+          <div className="sidebar-section">
+            <div className="tab-header">
               <button
-                className="btn btn-success"
-                onClick={handleRunCode}
-                disabled={isRunning}
+                className={`tab-btn ${activeTab === 'output' ? 'active' : ''}`}
+                onClick={() => setActiveTab('output')}
               >
-                <Play size={14} />
-                {isRunning ? 'Running...' : 'Run Code'}
+                Console Output
+              </button>
+              <button
+                className={`tab-btn ${activeTab === 'history' ? 'active' : ''}`}
+                onClick={() => setActiveTab('history')}
+              >
+                Job History ({jobsHistory.length})
               </button>
             </div>
-          </div>
 
-          <CodeEditor
-            language={language}
-            code={code}
-            onChange={(val) => setCode(val || '')}
-          />
-        </div>
-
-        {/* Right Side: Output & History */}
-        <div className="sidebar-section">
-          <div className="tab-header">
-            <button
-              className={`tab-btn ${activeTab === 'output' ? 'active' : ''}`}
-              onClick={() => setActiveTab('output')}
-            >
-              Console Output
-            </button>
-            <button
-              className={`tab-btn ${activeTab === 'history' ? 'active' : ''}`}
-              onClick={() => setActiveTab('history')}
-            >
-              Job History ({jobsHistory.length})
-            </button>
-          </div>
-
-          <div className="tab-content">
-            {activeTab === 'output' ? (
-              <OutputPanel job={currentJob} result={currentResult} isRunning={isRunning} />
-            ) : (
-              <ExecutionHistory
-                jobs={jobsHistory}
-                onSelectJob={(j) => {
-                  setCurrentJob(j);
-                  setCurrentResult(null);
-                  setActiveTab('output');
-                }}
-                isLoading={historyLoading}
-              />
-            )}
+            <div className="tab-content">
+              {activeTab === 'output' ? (
+                <OutputPanel job={currentJob} result={currentResult} isRunning={isRunning} />
+              ) : (
+                <ExecutionHistory
+                  jobs={jobsHistory}
+                  onSelectJob={(j) => {
+                    setCurrentJob(j);
+                    setCurrentResult(null);
+                    setActiveTab('output');
+                  }}
+                  isLoading={historyLoading}
+                />
+              )}
+            </div>
           </div>
         </div>
-      </div>
-
+      )}
       {showAuthModal && <AuthForms onClose={() => setShowAuthModal(false)} />}
     </div>
   );

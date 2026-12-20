@@ -2,6 +2,8 @@ import pino from 'pino';
 import { config } from '../config';
 
 export const logger = pino({
+  redact: ['email','token','password','authorization','apiKey'],
+  enabled: !process.argv.includes("--stdio"),
   level: config.nodeEnv === 'production' ? 'info' : 'debug',
   transport:
     config.nodeEnv !== 'production'

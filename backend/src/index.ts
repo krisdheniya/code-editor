@@ -1,3 +1,4 @@
+import agentRoutes from './agent/routes';
 import http from 'http';
 import express from 'express';
 import cors from 'cors';
@@ -44,6 +45,7 @@ app.get('/health', async (_req, res) => {
 // API Routes
 app.use('/api/auth', authRoutes);
 app.use('/api/execute', executeRoutes);
+app.use('/api/agent', agentRoutes);
 app.use('/api/jobs', jobsRoutes);
 
 // Error Handling Middleware

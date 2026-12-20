@@ -33,12 +33,15 @@ const docker = new Docker();
  * Create a new sandboxed Docker container for the given language.
  * The container is created but not started — call container.start() separately.
  */
-export async function createSandboxContainer(language: Language): Promise<Docker.Container> {
+export async function createSandboxContainer(
+  language: Language,
+  batch = false,
+): Promise<Docker.Container> {
   const langConfig = getLanguageConfig(language);
 
   const container = await docker.createContainer({
     Image: langConfig.dockerImage,
-    Cmd: ['sleep', 'infinity'], // Keep alive for warm pool; overridden on exec
+    Cmd: ['sleep', batch ? String(Math.ceil(config.execution.timeoutMs / 1000) + 30) : 'infinity'], // Keep alive for warm pool; overridden on exec
     WorkingDir: '/tmp/code',
     // Security & resource constraints
     HostConfig: {
@@ -59,7 +62,7 @@ export async function createSandboxContainer(language: Language): Promise<Docker
       ReadonlyRootfs: true,
       // Tmpfs mount for /tmp so user code can write there
       Tmpfs: {
-        '/tmp/code': 'rw,noexec,nosuid,size=64m',
+        '/tmp/code': 'rw,noexec,nosuid,size=64m,mode=1777',
       },
       // Auto-remove container when it stops
       AutoRemove: true,
@@ -76,7 +79,7 @@ export async function createSandboxContainer(language: Language): Promise<Docker
 
 /**
  * Execute user code inside a running container.
- * 
+ *
  * Flow:
  * 1. Write user code to /tmp/code/main.<ext> inside the container
  * 2. Run the language-specific command
@@ -87,7 +90,8 @@ export async function executeInContainer(
   container: Docker.Container,
   language: Language,
   code: string,
-  timeoutMs: number = config.execution.timeoutMs
+  timeoutMs: number = config.execution.timeoutMs,
+  stdin = '',
 ): Promise<ExecutionResult> {
   const langConfig = getLanguageConfig(language);
   const fileName = `main${langConfig.fileExtension}`;
@@ -95,25 +99,43 @@ export async function executeInContainer(
   const startTime = Date.now();
 
   try {
-    // Step 1: Write user code into the container
-    // We use exec to echo the code into a file since the container is already running
+    // Transfer bytes as positional arguments only. No user data enters shell syntax.
+    // Chunks stay below Linux's per-argument limit even for non-ASCII programs.
+    const chunks = Buffer.from(code)
+      .toString('base64')
+      .match(/.{1,60000}/g) || [''];
     const writeExec = await container.exec({
-      Cmd: ['sh', '-c', `cat > ${filePath}`],
-      AttachStdin: true,
+      Cmd: [
+        'sh',
+        '-c',
+        'file=$1; input=$2; shift 2; printf %s "$@" | base64 -d > "$file" && printf %s "$input" | base64 -d > /tmp/code/stdin',
+        'write',
+        filePath,
+        Buffer.from(stdin).toString('base64'),
+        ...chunks,
+      ],
       AttachStdout: true,
       AttachStderr: true,
     });
-
-    const writeStream = await writeExec.start({ hijack: true, stdin: true });
-    writeStream.write(code);
-    writeStream.end();
-
-    // Wait briefly for the write to complete
-    await new Promise(resolve => setTimeout(resolve, 100));
+    const written = await captureOutput(
+      await writeExec.start({ hijack: false, stdin: false }),
+      timeoutMs,
+    );
+    const inspectFinished = async (exec: Docker.Exec) => {
+      let status = await exec.inspect();
+      while (status.Running && Date.now() - startTime < timeoutMs) {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        status = await exec.inspect();
+      }
+      if (status.Running) throw Error('EXECUTION_TIMEOUT');
+      return status;
+    };
+    if ((await inspectFinished(writeExec)).ExitCode !== 0)
+      throw Error('Sandbox write failed ' + written.stderr.slice(0, 120));
 
     // Step 2: Execute the user's code
     const runExec = await container.exec({
-      Cmd: langConfig.runCommand(filePath),
+      Cmd: ['sh', '-c', 'exec "$@" < /tmp/code/stdin', 'run', ...langConfig.runCommand(filePath)],
       AttachStdout: true,
       AttachStderr: true,
     });
@@ -121,10 +143,12 @@ export async function executeInContainer(
     const execStream = await runExec.start({ hijack: false, stdin: false });
 
     // Step 3: Capture output with timeout
-    const { stdout, stderr } = await captureOutput(execStream, timeoutMs);
+    const reading = captureOutput(execStream, timeoutMs);
+
+    const { stdout, stderr } = await reading;
 
     // Step 4: Check exit code and container state
-    const execInspect = await runExec.inspect();
+    const execInspect = await inspectFinished(runExec);
     const exitCode = execInspect.ExitCode ?? 1;
     const executionTimeMs = Date.now() - startTime;
 
@@ -138,7 +162,7 @@ export async function executeInContainer(
     }
 
     return {
-      stdout: stdout.substring(0, 50_000), // Cap output size
+      stdout: stdout.replace(/\x00/g, '?'), // Cap output size
       stderr: oomKilled
         ? 'Error: Memory limit exceeded (OOM killed)\n' + stderr.substring(0, 50_000)
         : stderr.substring(0, 50_000),
@@ -172,8 +196,8 @@ export async function executeInContainer(
     log.error({ err: err.message, containerId: container.id }, 'Container execution failed');
     return {
       stdout: '',
-      stderr: `Internal error: ${err.message}`,
-      exitCode: 1,
+      stderr: 'Internal error: sandbox unavailable',
+      exitCode: -1,
       executionTimeMs,
       timedOut: false,
       oomKilled: false,
@@ -184,7 +208,10 @@ export async function executeInContainer(
 /**
  * Capture stdout and stderr from a Docker exec stream, with a hard timeout.
  */
-function captureOutput(stream: NodeJS.ReadableStream, timeoutMs: number): Promise<{ stdout: string; stderr: string }> {
+function captureOutput(
+  stream: NodeJS.ReadableStream,
+  timeoutMs: number,
+): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     let stdout = '';
     let stderr = '';
@@ -199,6 +226,8 @@ function captureOutput(stream: NodeJS.ReadableStream, timeoutMs: number): Promis
 
     // Docker multiplexes stdout/stderr into a single stream with headers.
     // We need to demultiplex it.
+    let outBytes = 0,
+      errBytes = 0;
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
 
@@ -208,11 +237,13 @@ function captureOutput(stream: NodeJS.ReadableStream, timeoutMs: number): Promis
     const stderrStream = new (require('stream').PassThrough)();
 
     stdoutStream.on('data', (chunk: Buffer) => {
-      stdoutChunks.push(chunk);
+      if (outBytes < 50000) stdoutChunks.push(chunk.subarray(0, 50000 - outBytes));
+      outBytes += chunk.length;
     });
 
     stderrStream.on('data', (chunk: Buffer) => {
-      stderrChunks.push(chunk);
+      if (errBytes < 50000) stderrChunks.push(chunk.subarray(0, 50000 - errBytes));
+      errBytes += chunk.length;
     });
 
     docker.modem.demuxStream(stream, stdoutStream, stderrStream);
@@ -221,8 +252,8 @@ function captureOutput(stream: NodeJS.ReadableStream, timeoutMs: number): Promis
       if (!finished) {
         finished = true;
         clearTimeout(timeout);
-        stdout = Buffer.concat(stdoutChunks).toString('utf-8');
-        stderr = Buffer.concat(stderrChunks).toString('utf-8');
+        stdout = Buffer.concat(stdoutChunks).toString('utf-8') + (outBytes > 50000 ? '[truncated]' : '');
+        stderr = Buffer.concat(stderrChunks).toString('utf-8').replace(/\x00/g, '?');
         resolve({ stdout, stderr });
       }
     });
